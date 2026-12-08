@@ -10,7 +10,7 @@
 - 保留请求方法、编码路径、查询参数、`Authorization` 和 `Range`，支持上传及分段下载。
 - 固定通过 HTTPS 访问 GitHub，请求路径不能指定其他上游主机。
 - 本地响应浏览器 CORS 预检，允许跨域调用；浏览器可读取 `Content-Length`、`Content-Range`、`Accept-Ranges`、`ETag` 和 `Location`。
-- GitHub 同源重定向改写为代理地址；外部 CDN 的签名地址保持原样。
+- GitHub 同源重定向改写为代理地址。Release 附件和仓库归档的 GitHub CDN 跳转由 Worker 跟随，Worker 直接流式返回文件。
 - 上游请求抛出异常时返回带 CORS 响应头的 `502`；上游正常返回的 HTTP 错误状态保持原样。
 
 ## 部署
@@ -39,15 +39,15 @@ https://github.com/octocat/Hello-World
 ```bash
 export GITHUB_PROXY='https://<worker-name>.<subdomain>.workers.dev'
 curl "$GITHUB_PROXY/octocat/Hello-World"
-curl -L -o repo.zip "$GITHUB_PROXY/octocat/Hello-World/archive/refs/heads/master.zip"
+curl -o repo.zip "$GITHUB_PROXY/octocat/Hello-World/archive/refs/heads/master.zip"
 ```
 
 需要认证时，可通过 `Authorization` 请求头传入令牌。不要将令牌写入 `worker.js` 或提交到仓库中。跨域请求不支持 `credentials: 'include'` 的 Cookie 认证。
 
 ## 重定向与限制
 
-- **外部 CDN 需要客户端能够直接访问。** Worker 不自动跟随重定向。GitHub 域内跳转继续经过代理，跳到其他域名时由客户端直接访问；命令行下载可使用 `curl -L`。浏览器下载还取决于 CDN 自身的 CORS 策略。
-- 采用手动重定向，避免 Workers 将 `Authorization`、`Cookie` 等请求头自动转发给外部目标，详见 [Cloudflare Request 文档](https://developers.cloudflare.com/workers/runtime-apis/request/)。使用 curl 时不要为此添加会跨域转发凭证的 `--location-trusted`。
+- Worker 为无请求体的 `GET` 和 `HEAD` 跟随最多 5 次指向 GitHub 下载域名的 HTTPS 跳转，保留签名查询参数、`Range` 和条件请求头。其他域名的初始跳转仍由客户端处理。
+- Worker 逐次检查跳转目标，并仅向 `github.com` 发送 `Authorization` 和 `Cookie`。参见 [Cloudflare Request 文档](https://developers.cloudflare.com/workers/runtime-apis/request/)。
 - GitHub API（`api.github.com`）和静态资源等独立域名不会自动经过代理。不改写网页 HTML、页面中的链接或 Cookie 域名，不能保证完整网页浏览功能。
 - 没有实现应用层缓存、重试、自定义超时或代理访问认证。公开部署后，知道地址的人可以使用该代理；如需限制使用，应另行配置入口访问控制。
 - 流式转发不会绕过 Cloudflare 的请求体大小、资源和套餐限制，具体以 [Workers 限制文档](https://developers.cloudflare.com/workers/platform/limits/) 为准。

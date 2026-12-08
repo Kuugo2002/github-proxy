@@ -4,6 +4,19 @@ const http = require('node:http');
 const https = require('node:https');
 const { pipeline } = require('node:stream');
 
+const DOWNLOAD_ORIGINS = new Set([
+  'https://release-assets.githubusercontent.com',
+  'https://objects.githubusercontent.com',
+  'https://github-releases.githubusercontent.com',
+  'https://codeload.github.com',
+]);
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_DOWNLOAD_REDIRECTS = 5;
+const DOWNLOAD_HEADERS = [
+  'accept', 'accept-encoding', 'user-agent', 'range', 'if-range',
+  'if-match', 'if-none-match', 'if-modified-since', 'if-unmodified-since',
+];
+
 const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
   'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade',
@@ -38,7 +51,9 @@ function createProxyServer({
   }
   timeoutMs = positiveInteger(timeoutMs, 'UPSTREAM_TIMEOUT_MS', 30_000);
   const client = target.protocol === 'https:' ? https : http;
-  const agent = new client.Agent({ keepAlive: true, maxSockets: 128, maxFreeSockets: 16 });
+  const agentOptions = { keepAlive: true, maxSockets: 128, maxFreeSockets: 16 };
+  const agent = new client.Agent(agentOptions);
+  const downloadAgent = client === https ? agent : new https.Agent(agentOptions);
 
   const server = http.createServer((req, res) => {
     // The destination is fixed: request paths can never select another host.
@@ -63,12 +78,9 @@ function createProxyServer({
 
     const headers = filterHeaders(req.headers);
     headers.host = target.host;
-    const proxyReq = client.request(target, {
-      path: req.url,
-      method: req.method,
-      headers,
-      agent,
-    });
+    const canFollowDownload = (req.method === 'GET' || req.method === 'HEAD') &&
+      !req.headers['transfer-encoding'] && Number(req.headers['content-length'] || 0) === 0;
+    let proxyReq;
     let proxyRes;
     let timedOut = false;
 
@@ -85,30 +97,59 @@ function createProxyServer({
       res.end(timedOut ? 'Upstream request timed out' : 'Upstream request failed');
     }
 
-    // An inactivity timeout allows long downloads while bounding stalled connections.
-    proxyReq.setTimeout(timeoutMs, () => {
-      timedOut = true;
-      proxyReq.destroy(Object.assign(new Error('Upstream timeout'), { code: 'ETIMEDOUT' }));
-    });
-    proxyReq.on('error', fail);
-    proxyReq.on('response', (response) => {
-      proxyRes = response;
-      const responseHeaders = filterHeaders(response.headers);
-      if (responseHeaders.location) {
-        try {
-          const location = new URL(responseHeaders.location, target.origin + req.url);
-          if (location.origin === target.origin) {
-            responseHeaders.location = location.pathname + location.search + location.hash;
-          }
-        } catch {
-          // Preserve unusual upstream Location values unchanged.
-        }
-      }
-      res.writeHead(response.statusCode || 502, { ...responseHeaders, ...corsHeaders });
-      pipeline(response, res, (err) => {
-        if (err && !req.destroyed && !res.destroyed) fail(err);
+    function sendRequest(url, path, hop = 0) {
+      const outgoingHeaders = hop ? Object.fromEntries(DOWNLOAD_HEADERS
+        .filter(name => headers[name] !== undefined).map(name => [name, headers[name]])) : headers;
+      const outgoing = (hop ? https : client).request(url, {
+        path,
+        method: req.method,
+        headers: outgoingHeaders,
+        agent: hop ? downloadAgent : agent,
       });
-    });
+      proxyReq = outgoing;
+
+      // An inactivity timeout allows long downloads while bounding stalled connections.
+      outgoing.setTimeout(timeoutMs, () => {
+        timedOut = true;
+        outgoing.destroy(Object.assign(new Error('Upstream timeout'), { code: 'ETIMEDOUT' }));
+      });
+      outgoing.on('error', err => {
+        if (outgoing === proxyReq) fail(err);
+      });
+      outgoing.on('response', response => {
+        proxyRes = response;
+        const responseHeaders = filterHeaders(response.headers);
+        const location = responseHeaders.location && URL.parse(responseHeaders.location, url.origin + path);
+        if (canFollowDownload && REDIRECT_STATUSES.has(response.statusCode) && responseHeaders.location) {
+          if (location && !location.username && !location.password && DOWNLOAD_ORIGINS.has(location.origin)) {
+            response.destroy();
+            if (hop === MAX_DOWNLOAD_REDIRECTS) {
+              fail(new Error('Too many download redirects'));
+              return;
+            }
+            sendRequest(location, location.pathname + location.search, hop + 1);
+            return;
+          }
+          if (hop) {
+            response.destroy();
+            fail(new Error('Unexpected download redirect'));
+            return;
+          }
+        }
+        if (location && location.origin === target.origin) {
+          const relativeLocation = location.pathname + location.search + location.hash;
+          responseHeaders.location = relativeLocation.startsWith('//') ? '/.' + relativeLocation : relativeLocation;
+        }
+        res.writeHead(response.statusCode || 502, { ...responseHeaders, ...corsHeaders });
+        pipeline(response, res, err => {
+          if (err && !req.destroyed && !res.destroyed) fail(err);
+        });
+      });
+      if (hop) outgoing.end();
+      else pipeline(req, outgoing, err => {
+        if (err) outgoing.destroy(err);
+      });
+    }
 
     // Stop upstream work immediately if the client abandons an upload or download.
     req.on('aborted', () => proxyReq.destroy());
@@ -118,12 +159,13 @@ function createProxyServer({
         proxyRes?.destroy();
       }
     });
-    pipeline(req, proxyReq, (err) => {
-      if (err) proxyReq.destroy(err);
-    });
+    sendRequest(target, req.url);
   });
 
-  server.on('close', () => agent.destroy());
+  server.on('close', () => {
+    agent.destroy();
+    if (downloadAgent !== agent) downloadAgent.destroy();
+  });
   return server;
 }
 
